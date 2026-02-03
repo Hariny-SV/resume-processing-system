@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+venv/
+.env
+
+# OS
+.DS_Store
+
+# Resume files (NEVER push)
+data/
+C:/data/
+*.pdf
+*.doc
+*.docx
+
+# Logs
+*.log
