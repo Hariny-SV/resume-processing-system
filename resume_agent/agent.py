@@ -1,8 +1,22 @@
+"""
+ResumeAgent – orchestrates the full 9-step ingestion pipeline.
 
+FLOW (do not change order):
+  1  Fetch base64 from JobDiva
+  2  Detect file type from magic bytes
+  3  Save PERMANENT decoded file  →  resumes/<id>.<pdf|docx|doc>
+  4  Save base64 to MySQL         →  resumes table  (source of truth)
+  5  Re-fetch base64 FROM MySQL   →  enforces DB as source of truth
+  6  Save TEMP base64 text file   →  temp/<id>_temp.base64
+  7  Read temp file → decode in memory → extract text (pdfminer / python-docx)
+  8  OpenAI structured extraction
+  9  Save extracted data via MCP  →  extracted_resume_data + resume_skills
+"""
 
 import os
 import sys
 import base64
+import io
 import mysql.connector
 from dotenv import load_dotenv
 
@@ -25,48 +39,74 @@ class ResumeAgent:
             raise RuntimeError("MYSQL env vars not set")
 
         self.extractor = OpenAIResumeExtractor()
-        self.jobdiva = JobDivaClient()
+        self.jobdiva   = JobDivaClient()
         FileStorageConfig.initialize_directories()
 
         print("\n" + "=" * 60)
         print("RESUME AGENT INITIALIZED")
         print("=" * 60 + "\n")
 
-   
+    # ==================================================
+    # FILE TYPE DETECTION  (magic-byte sniff)
+    # ==================================================
 
-    def _detect_file_type(self, base64_content):
+    @staticmethod
+    def _detect_file_type(base64_content: str) -> str:
         try:
+            # Only need first ~16 bytes worth of base64 to sniff magic bytes
             decoded = base64.b64decode(base64_content[:100])
-            if decoded.startswith(b"%PDF"):
+            if decoded[:4] == b"%PDF":
                 return "pdf"
-            if decoded.startswith(b"PK"):
+            if decoded[:2] == b"PK":                          # zip → docx
                 return "docx"
-            if decoded.startswith(b"\xd0\xcf\x11\xe0"):
+            if decoded[:4] == b"\xd0\xcf\x11\xe0":           # OLE2 → doc
                 return "doc"
-            return "pdf"
+            return "pdf"                                      # default fallback
         except Exception:
             return "pdf"
 
-    def save_original_file(self, resume_id, base64_content, file_type):
-        file_path = FileStorageConfig.get_resume_path(resume_id, file_type)
-        saved_path = FileStorageConfig.save_base64_to_file(base64_content, file_path)
-        print(f"[AGENT] Original file saved: {saved_path}")
-        return saved_path
+    # ==================================================
+    # TEXT EXTRACTION  (in-memory, nothing written to disk)
+    # ==================================================
 
-    def create_temp_file(self, resume_id, base64_content, file_type):
-        temp_path = FileStorageConfig.get_temp_path(resume_id, file_type)
-        saved_path = FileStorageConfig.save_base64_to_file(base64_content, temp_path)
-        print(f"[AGENT] Temp file created: {saved_path}")
-        return saved_path
+    @staticmethod
+    def _extract_text_from_base64(base64_content: str, file_type: str) -> str:
+        """
+        Decode base64 → bytes in memory → extract text.
+        Supports pdf (pdfminer) and docx (python-docx).
+        Nothing is written to disk here.
+        """
+        raw_bytes = base64.b64decode(base64_content)
 
+        if file_type == "pdf":
+            from pdfminer.high_level import extract_text as pdf_extract
+            text = pdf_extract(io.BytesIO(raw_bytes))
+            return text or ""
 
-    # DB Operations (DIRECT for base64)
+        if file_type in ("docx",):
+            from docx import Document as DocxDocument
+            doc = DocxDocument(io.BytesIO(raw_bytes))
+            return "\n".join(p.text for p in doc.paragraphs)
 
+        if file_type == "doc":
+            # python-docx can't read legacy .doc
+            # Best-effort: try pdfminer (will fail gracefully)
+            print("[AGENT] WARNING: .doc format – falling back to pdfminer (may be empty)")
+            from pdfminer.high_level import extract_text as pdf_extract
+            try:
+                return pdf_extract(io.BytesIO(raw_bytes)) or ""
+            except Exception:
+                return ""
 
-    def save_base64_direct(self, resume_id, candidate_id, base64_data, file_type, file_path):
-        print("[AGENT] Saving base64 to DB (DIRECT)")
+        return ""
 
-        conn = mysql.connector.connect(
+    # ==================================================
+    # DB  –  direct MySQL  (base64 in / out only)
+    # ==================================================
+
+    @staticmethod
+    def _db_connect():
+        return mysql.connector.connect(
             host=os.getenv("MYSQL_HOST"),
             port=int(os.getenv("MYSQL_PORT")),
             database=os.getenv("MYSQL_DATABASE"),
@@ -74,151 +114,166 @@ class ResumeAgent:
             password=os.getenv("MYSQL_PASSWORD"),
         )
 
-        cursor = conn.cursor()
-        cursor.execute(
+    def save_base64_to_db(self, resume_id, candidate_id, base64_data, file_type, file_path):
+        """Step 4 – upsert into resumes table."""
+        print("[AGENT] Saving base64 to DB …")
+        conn = self._db_connect()
+        cur  = conn.cursor()
+        cur.execute(
             """
             INSERT INTO resumes (resume_id, candidate_id, resume_base64, file_type, file_path)
             VALUES (%s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
                 resume_base64 = VALUES(resume_base64),
-                file_type = VALUES(file_type),
-                file_path = VALUES(file_path)
+                file_type     = VALUES(file_type),
+                file_path     = VALUES(file_path)
             """,
             (resume_id, candidate_id, base64_data, file_type, file_path),
         )
-
         conn.commit()
-        cursor.close()
+        cur.close()
         conn.close()
+        print("[AGENT] Base64 saved to DB ✓")
 
-        print("[AGENT] Base64 saved successfully")
-
-    def fetch_base64_from_db(self, resume_id):
-        print(f"[AGENT] Fetching base64 FROM DB for {resume_id}")
-
-        conn = mysql.connector.connect(
-            host=os.getenv("MYSQL_HOST"),
-            port=int(os.getenv("MYSQL_PORT")),
-            database=os.getenv("MYSQL_DATABASE"),
-            user=os.getenv("MYSQL_USER"),
-            password=os.getenv("MYSQL_PASSWORD"),
-        )
-
-        cursor = conn.cursor()
-        cursor.execute("SELECT resume_base64 FROM resumes WHERE resume_id = %s", (resume_id,))
-        row = cursor.fetchone()
-
-        cursor.close()
+    def fetch_base64_from_db(self, resume_id) -> str:
+        """Step 5 – always re-read from DB (source of truth)."""
+        print(f"[AGENT] Re-fetching base64 FROM DB for {resume_id} …")
+        conn = self._db_connect()
+        cur  = conn.cursor()
+        cur.execute("SELECT resume_base64 FROM resumes WHERE resume_id = %s", (resume_id,))
+        row  = cur.fetchone()
+        cur.close()
         conn.close()
-
         if not row:
             raise RuntimeError(f"Resume {resume_id} not found in DB")
-
+        print("[AGENT] Base64 fetched from DB ✓")
         return row[0]
 
+    # ==================================================
+    # MCP  –  extracted data only
+    # ==================================================
 
-    # MCP (EXTRACTED DATA ONLY)
-
-    async def save_extracted_via_mcp(self, resume_id, candidate_id, extracted_data, temp_file_path):
-        print("[AGENT] Saving extracted data via MCP")
+    async def _save_extracted_via_mcp(self, resume_id, candidate_id, extracted_data, temp_file_path):
+        """Step 9 – spin up MCP server subprocess, call save tool."""
+        print("[AGENT] Saving extracted data via MCP …")
 
         params = StdioServerParameters(
             command="python",
             args=["-m", "mcp_server.server"],
         )
 
-        async with stdio_client(params) as (r, w):
-            async with ClientSession(r, w) as session:
+        async with stdio_client(params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 await session.call_tool(
                     "save_extracted_resume",
                     {
-                        "resume_id": resume_id,
-                        "candidate_id": candidate_id,
+                        "resume_id":      resume_id,
+                        "candidate_id":   candidate_id,
                         "extracted_data": extracted_data,
                         "temp_file_path": temp_file_path,
                     },
                 )
 
-        print("[AGENT] Extracted data saved via MCP")
+        print("[AGENT] Extracted data saved via MCP ✓")
 
-    # --------------------------------------------------
-    # SINGLE RESUME INGESTION
-    # --------------------------------------------------
+    # ==================================================
+    # SINGLE RESUME  –  full 9-step pipeline
+    # ==================================================
 
-    async def ingest_jobdiva_resume(self, candidate_id, resume_id):
+    async def ingest_jobdiva_resume(self, candidate_id: str, resume_id: str) -> dict:
         print("\n" + "=" * 70)
         print("PROCESSING RESUME")
         print("=" * 70)
-        print(f"Resume ID:    {resume_id}")
-        print(f"Candidate ID: {candidate_id}")
+        print(f"  Resume ID:    {resume_id}")
+        print(f"  Candidate ID: {candidate_id}")
         print("=" * 70 + "\n")
 
-        # STEP 1: JobDiva
-        content = self.jobdiva.get_resume_content(resume_id)
+        # ── 1  Fetch base64 from JobDiva ────────────────────────
+        content    = self.jobdiva.get_resume_content(resume_id)
         base64_data = content["base64"]
-        text = content["text"]
-
         if not base64_data:
             raise RuntimeError("Empty base64 from JobDiva")
+        print("[AGENT] Step 1 ✓  base64 received from JobDiva")
 
-        # STEP 2: Detect type
+        # ── 2  Detect file type ─────────────────────────────────
         file_type = self._detect_file_type(base64_data)
+        print(f"[AGENT] Step 2 ✓  detected file_type = {file_type}")
 
-        # STEP 3: Save original file
-        file_path = self.save_original_file(resume_id, base64_data, file_type)
+        # ── 3  Save PERMANENT decoded file ──────────────────────
+        perm_path = FileStorageConfig.get_resume_path(resume_id, file_type)
+        perm_saved = FileStorageConfig.save_decoded_file(base64_data, perm_path)
+        print(f"[AGENT] Step 3 ✓  permanent file: {perm_saved}")
 
-        # STEP 4: Save base64 to DB
-        self.save_base64_direct(resume_id, candidate_id, base64_data, file_type, file_path)
+        # ── 4  Save base64 to DB ────────────────────────────────
+        self.save_base64_to_db(resume_id, candidate_id, base64_data, file_type, perm_saved)
+        print("[AGENT] Step 4 ✓  base64 in DB")
 
-        # STEP 5: Fetch base64 from DB (SOURCE OF TRUTH)
+        # ── 5  Re-fetch base64 from DB  (source of truth) ──────
         db_base64 = self.fetch_base64_from_db(resume_id)
+        print("[AGENT] Step 5 ✓  base64 re-fetched from DB")
 
-        # STEP 6: Temp file from DB base64
-        temp_file_path = self.create_temp_file(resume_id, db_base64, file_type)
+        # ── 6  Save TEMP base64 text file ───────────────────────
+        temp_path  = FileStorageConfig.get_temp_path(resume_id)
+        temp_saved = FileStorageConfig.save_base64_text(db_base64, temp_path)
+        print(f"[AGENT] Step 6 ✓  temp base64 file: {temp_saved}")
 
-        # STEP 7: Extract
-        extracted = self.extractor.extract(text)
+        # ── 7  Read temp file → decode in memory → extract text ─
+        #       We READ the temp file back (enforces it exists & is valid),
+        #       then decode in-memory for the text parser.
+        raw_b64_from_temp = open(temp_path, "r", encoding="utf-8").read()
+        resume_text = self._extract_text_from_base64(raw_b64_from_temp, file_type)
+        print(f"[AGENT] Step 7 ✓  extracted {len(resume_text)} chars of text")
+
+        # ── 8  OpenAI structured extraction ─────────────────────
+        extracted = self.extractor.extract(resume_text)
         extracted["score"] = float(extracted.get("score", 0.0))
+        print(f"[AGENT] Step 8 ✓  OpenAI extraction done (score={extracted['score']})")
 
-        # STEP 8: Save extracted via MCP
-        await self.save_extracted_via_mcp(resume_id, candidate_id, extracted, temp_file_path)
+        # ── 9  Save via MCP ─────────────────────────────────────
+        await self._save_extracted_via_mcp(
+            resume_id, candidate_id, extracted, temp_saved
+        )
+        print("[AGENT] Step 9 ✓  saved via MCP")
 
         print("\n" + "=" * 70)
-        print(f"✓ SUCCESS: {resume_id}")
+        print(f"✓  SUCCESS: {resume_id}")
         print("=" * 70 + "\n")
-
         return extracted
 
-
+    # ==================================================
+    # BATCH  –  the method the test scripts actually call
+    # ==================================================
 
     async def ingest_from_jobdiva(self, from_date: str, to_date: str):
-        print("\n" + "=" * 70)
-        print("JOBDIVA BATCH INGESTION")
-        print("=" * 70)
-        print(f"Date range: {from_date} → {to_date}")
-        print("=" * 70 + "\n")
-
+        """
+        Fetch candidate list from JobDiva for date range,
+        then run ingest_jobdiva_resume for each one.
+        """
+        print(f"\n[AGENT] Fetching resume list: {from_date} → {to_date}")
         resumes = self.jobdiva.get_resumes(from_date, to_date)
-        print(f"Found {len(resumes)} resume(s)")
 
-        success = 0
-        failed = 0
+        if not resumes:
+            print("[AGENT] No resumes found in date range.")
+            return
 
-        for i, item in enumerate(resumes, 1):
-            print(f"\n[{i}/{len(resumes)}]")
+        print(f"[AGENT] Processing {len(resumes)} resume(s) …\n")
+
+        succeeded = 0
+        failed    = 0
+
+        for item in resumes:
+            candidate_id = item["candidate_id"]
+            resume_id    = item["resume_id"]
             try:
-                await self.ingest_jobdiva_resume(
-                    candidate_id=item["candidate_id"],
-                    resume_id=item["resume_id"],
-                )
-                success += 1
+                await self.ingest_jobdiva_resume(candidate_id, resume_id)
+                succeeded += 1
             except Exception as e:
-                print(f" Failed {item['resume_id']}: {e}")
+                print(f"\n[AGENT] ✗  FAILED {resume_id}: {e}")
+                import traceback
+                traceback.print_exc()
                 failed += 1
 
         print("\n" + "=" * 70)
-        print("BATCH COMPLETE")
-        print(f"Success: {success}")
-        print(f"Failed:  {failed}")
+        print(f"BATCH COMPLETE  –  succeeded: {succeeded}  |  failed: {failed}")
         print("=" * 70 + "\n")
