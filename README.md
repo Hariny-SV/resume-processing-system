@@ -7,7 +7,7 @@ A resume ingestion pipeline that fetches resumes from JobDiva, stores them in My
 ## What This Does
 
 - Fetches resumes from JobDiva
-- Stores resume base64 in MySQL (single source of truth)
+- Stores resume base64 in MySQL 
 - Saves resume files locally
 - Extracts structured data using OpenAI
 - Stores extracted data and normalized skills in MySQL
@@ -84,8 +84,6 @@ JOBDIVA_CLIENT_ID=your_client_id
 JOBDIVA_USERNAME=your_username
 JOBDIVA_PASSWORD=your_password
 ```
-
-**Warning:** Never commit `.env` to Git.
 
 ---
 
