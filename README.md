@@ -152,7 +152,6 @@ JobDiva API
 7. Save Skills (MySQL)
 ```
 
-**Key:** MySQL is the single source of truth for resume content.
 
 ---
 
